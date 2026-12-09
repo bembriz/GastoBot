@@ -1,4 +1,9 @@
-"""Extraccion multimodal — Gemini multi-key -> Kimi (fallback en cadena)."""
+"""Extraccion multimodal — DeepSeek / Gemini multi-key / Kimi (fallback en cadena).
+
+Cada proveedor se espacia segun su limite real (ver ``app.expenses.rate_limit``):
+DeepSeek no requiere pacing (limite por concurrencia), Gemini ~15 RPM y Kimi
+~3 RPM. Ante 429/5xx se reintenta con backoff exponencial en lugar de fallar.
+"""
 
 import base64
 import json
@@ -7,14 +12,36 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from app.expenses.rate_limit import (
+    MinIntervalLimiter,
+    backoff_seconds,
+    deepseek_limiter,
+    gemini_limiter,
+    is_retryable_status,
+    kimi_limiter,
+    max_retries,
+    parse_retry_after,
+)
+
 GEMINI_MODEL = os.environ.get("GASTOSIA_GEMINI_MODEL", "gemini-2.0-flash")
 
-GEMINI_TIMEOUT_S = int(os.environ.get("GASTOSIA_EXTRACTION_TIMEOUT", "120"))
-GEMINI_TIMEOUT_MS = GEMINI_TIMEOUT_S * 1000
+EXTRACTION_TIMEOUT_S = int(os.environ.get("GASTOSIA_EXTRACTION_TIMEOUT", "120"))
+GEMINI_TIMEOUT_MS = EXTRACTION_TIMEOUT_S * 1000
 
 KIMI_API_KEY = os.environ.get("GASTOSIA_KIMI_API_KEY", "").strip()
 KIMI_MODEL = os.environ.get("GASTOSIA_KIMI_MODEL", "kimi-k2.6")
 KIMI_BASE = "https://api.moonshot.ai/v1/chat/completions"
+
+DEEPSEEK_API_KEY = os.environ.get("GASTOSIA_DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_MODEL = os.environ.get("GASTOSIA_DEEPSEEK_MODEL", "deepseek-flash")
+DEEPSEEK_BASE = os.environ.get("GASTOSIA_DEEPSEEK_BASE", "https://api.deepseek.com").rstrip("/")
+DEEPSEEK_URL = f"{DEEPSEEK_BASE}/chat/completions"
+
+# Orden automatico cuando no se elige motor explicitamente. DeepSeek va primero
+# porque no tiene limite por RPM; Gemini y Kimi quedan como respaldo.
+AUTO_ENGINE_ORDER = ("deepseek", "gemini", "kimi")
+
+EventCallback = Callable[[str], None] | None
 
 
 def _collect_gemini_keys() -> list[str]:
@@ -78,6 +105,8 @@ async def _gemini_extract(image_path: str, mime: str, api_key: str) -> dict[str,
     from google import genai
     from google.genai import types
 
+    await gemini_limiter().acquire()
+
     with open(image_path, "rb") as f:
         image_data = f.read()
 
@@ -104,21 +133,34 @@ async def _gemini_extract(image_path: str, mime: str, api_key: str) -> dict[str,
     }
 
 
-async def _kimi_extract(image_path: str, mime: str) -> dict[str, Any]:
+async def _openai_vision_extract(
+    *,
+    provider: str,
+    url: str,
+    api_key: str,
+    model: str,
+    image_path: str,
+    mime: str,
+    limiter: MinIntervalLimiter,
+    emit: EventCallback,
+) -> dict[str, Any]:
+    """Cliente OpenAI-compatible con imagen inline (Kimi y DeepSeek).
+
+    Espacia cada intento con ``limiter`` y reintenta ante 429/5xx con backoff.
+    Devuelve siempre un dict (nunca lanza por errores HTTP).
+    """
     import httpx
 
     with open(image_path, "rb") as f:
-        image_data = f.read()
+        encoded = base64.b64encode(f.read()).decode("utf-8")
 
-    encoded = base64.b64encode(image_data).decode("utf-8")
     data_url = f"data:{mime};base64,{encoded}"
-
     headers = {
-        "Authorization": f"Bearer {KIMI_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     body = {
-        "model": KIMI_MODEL,
+        "model": model,
         "messages": [
             {
                 "role": "user",
@@ -131,23 +173,83 @@ async def _kimi_extract(image_path: str, mime: str) -> dict[str, Any]:
         "thinking": {"type": "disabled"},
     }
 
-    async with httpx.AsyncClient(timeout=120) as client:
-        resp = await client.post(KIMI_BASE, headers=headers, json=body)
+    attempts = max_retries()
+    last_error = f"{provider}: sin respuesta"
 
-    if resp.status_code != 200:
+    for attempt in range(1, attempts + 1):
+        waited = await limiter.acquire()
+        if waited > 0 and emit is not None:
+            emit(f"{provider}: esperando {waited:.0f}s por limite de cuota")
+
+        try:
+            async with httpx.AsyncClient(timeout=EXTRACTION_TIMEOUT_S) as client:
+                resp = await client.post(url, headers=headers, json=body)
+        except Exception as e:  # noqa: BLE001 - red/timeout: reintentable
+            last_error = f"{provider}: {e!s:.120}"
+            if emit is not None:
+                emit(last_error)
+            if attempt < attempts:
+                limiter.penalize(backoff_seconds(attempt))
+                continue
+            break
+
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = json.loads(resp.text.strip())
+            content = data["choices"][0]["message"]["content"]
+            return {"raw_response": content, "engine": provider, "error_message": None}
+
+        body_text = resp.text[:300]
+        if is_retryable_status(resp.status_code, body_text):
+            delay = parse_retry_after(resp.headers, body_text) or backoff_seconds(attempt)
+            last_error = f"{provider} error {resp.status_code}: {body_text[:200]}"
+            if emit is not None:
+                emit(
+                    f"{provider}: limite alcanzado (HTTP {resp.status_code}), "
+                    f"reintento en {delay:.0f}s"
+                )
+            if attempt < attempts:
+                limiter.penalize(delay)
+                continue
+            break
+
         return {
             "raw_response": "",
-            "engine": "kimi",
-            "error_message": f"Kimi error {resp.status_code}: {resp.text[:200]}",
+            "engine": provider,
+            "error_message": f"{provider} error {resp.status_code}: {body_text[:200]}",
         }
 
-    data = resp.json()
-    content = data["choices"][0]["message"]["content"]
-    return {
-        "raw_response": content,
-        "engine": "kimi",
-        "error_message": None,
-    }
+    return {"raw_response": "", "engine": provider, "error_message": last_error}
+
+
+async def _kimi_extract(image_path: str, mime: str, emit: EventCallback = None) -> dict[str, Any]:
+    return await _openai_vision_extract(
+        provider="kimi",
+        url=KIMI_BASE,
+        api_key=KIMI_API_KEY,
+        model=KIMI_MODEL,
+        image_path=image_path,
+        mime=mime,
+        limiter=kimi_limiter(),
+        emit=emit,
+    )
+
+
+async def _deepseek_extract(
+    image_path: str, mime: str, emit: EventCallback = None
+) -> dict[str, Any]:
+    return await _openai_vision_extract(
+        provider="deepseek",
+        url=DEEPSEEK_URL,
+        api_key=DEEPSEEK_API_KEY,
+        model=DEEPSEEK_MODEL,
+        image_path=image_path,
+        mime=mime,
+        limiter=deepseek_limiter(),
+        emit=emit,
+    )
 
 
 async def extract_from_image(
@@ -163,50 +265,74 @@ async def extract_from_image(
         if on_event is not None:
             on_event(msg)
 
-    try_gemini = preferred_engine in (None, "gemini")
-    try_kimi = preferred_engine in (None, "kimi")
+    def success(raw_response: str, engine: str) -> dict[str, Any]:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return _build_response(raw_response, elapsed_ms, engine, None)
 
-    # 1. Probar todas las keys de Gemini
-    if try_gemini:
-        for i, key in enumerate(GEMINI_API_KEYS):
-            label = f"Gemini({i + 1})"
-            emit(f"{label}: intentando extraccion...")
+    order = list(AUTO_ENGINE_ORDER) if preferred_engine is None else [preferred_engine]
+
+    for engine in order:
+        if engine == "deepseek":
+            if not DEEPSEEK_API_KEY:
+                collected_errors.append("DeepSeek: no configurado")
+                emit("DeepSeek: no configurado")
+                continue
+            emit("DeepSeek: intentando extraccion...")
             try:
-                result = await _gemini_extract(image_path, mime, key)
-                if not result.get("error_message"):
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    emit(f"{label}: exitoso")
-                    return _build_response(result["raw_response"], elapsed_ms, "gemini", None)
-                collected_errors.append(f"{label}: {result['error_message']}")
-                emit(f"{label}: {result['error_message']}")
-            except Exception as e:
-                err_str = str(e)
-                if "RESOURCE_EXHAUSTED" in err_str or "429" in err_str:
-                    collected_errors.append(f"{label}: cuota agotada")
-                    print(f"[Extraction] {label} sin cuota, probando siguiente...", flush=True)
-                    emit(f"{label}: cuota agotada")
-                else:
-                    collected_errors.append(f"{label}: {err_str[:120]}")
-                    print(f"[Extraction] {label} error: {err_str[:120]}", flush=True)
-                    emit(f"{label}: {err_str[:120]}")
-
-    # 2. Kimi como ultimo recurso (o motor unico si se prefirio)
-    if try_kimi and KIMI_API_KEY:
-        emit("Kimi: intentando extraccion...")
-        try:
-            result = await _kimi_extract(image_path, mime)
+                result = await _deepseek_extract(image_path, mime, emit=emit)
+            except Exception as e:  # noqa: BLE001 - una falla no debe abortar la cadena
+                collected_errors.append(f"DeepSeek: {e!s:.120}")
+                emit(f"DeepSeek: {e!s:.120}")
+                continue
             if not result.get("error_message"):
-                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                emit("DeepSeek: exitoso")
+                return success(str(result.get("raw_response") or ""), "deepseek")
+            collected_errors.append(f"DeepSeek: {result['error_message']}")
+            emit(f"DeepSeek: {result['error_message']}")
+
+        elif engine == "gemini":
+            if not GEMINI_API_KEYS:
+                collected_errors.append("Gemini: no configurado")
+                emit("Gemini: no configurado")
+                continue
+            for i, key in enumerate(GEMINI_API_KEYS):
+                label = f"Gemini({i + 1})"
+                emit(f"{label}: intentando extraccion...")
+                try:
+                    result = await _gemini_extract(image_path, mime, key)
+                    if not result.get("error_message"):
+                        emit(f"{label}: exitoso")
+                        return success(str(result.get("raw_response") or ""), "gemini")
+                    collected_errors.append(f"{label}: {result['error_message']}")
+                    emit(f"{label}: {result['error_message']}")
+                except Exception as e:
+                    err_str = str(e)
+                    if "RESOURCE_EXHAUSTED" in err_str or "429" in err_str:
+                        collected_errors.append(f"{label}: cuota agotada")
+                        print(f"[Extraction] {label} sin cuota, probando siguiente...", flush=True)
+                        emit(f"{label}: cuota agotada")
+                    else:
+                        collected_errors.append(f"{label}: {err_str[:120]}")
+                        print(f"[Extraction] {label} error: {err_str[:120]}", flush=True)
+                        emit(f"{label}: {err_str[:120]}")
+
+        elif engine == "kimi":
+            if not KIMI_API_KEY:
+                collected_errors.append("Kimi: no configurado")
+                emit("Kimi: no configurado")
+                continue
+            emit("Kimi: intentando extraccion...")
+            try:
+                result = await _kimi_extract(image_path, mime, emit=emit)
+            except Exception as e:  # noqa: BLE001 - una falla no debe abortar la cadena
+                collected_errors.append(f"Kimi: {e!s:.120}")
+                emit(f"Kimi: {e!s:.120}")
+                continue
+            if not result.get("error_message"):
                 emit("Kimi: exitoso")
-                return _build_response(result["raw_response"], elapsed_ms, "kimi", None)
+                return success(str(result.get("raw_response") or ""), "kimi")
             collected_errors.append(f"Kimi: {result['error_message']}")
             emit(f"Kimi: {result['error_message']}")
-        except Exception as e:
-            collected_errors.append(f"Kimi: {e!s:.120}")
-            emit(f"Kimi: {e!s:.120}")
-    elif try_kimi:
-        collected_errors.append("Kimi: no configurado")
-        emit("Kimi: no configurado")
 
     error_msg = " | ".join(collected_errors) if collected_errors else "Ningun motor configurado"
     print(f"[Extraction] Todos los motores fallaron: {error_msg}", flush=True)
@@ -269,12 +395,42 @@ def _parse_json_response(text: str) -> tuple[dict[str, Any] | None, bool]:
         return None, False
 
 
-def _normalize_extraction(data: dict[str, Any]) -> dict[str, Any]:
-    if "amount" in data and isinstance(data["amount"], str):
+def _normalize_amount(value: Any) -> float:
+    """Convierte el monto a float positivo (los gastos se registran positivos)."""
+    if isinstance(value, str):
+        cleaned = value.replace("$", "").replace(",", "").replace(" ", "").strip()
+        cleaned = cleaned.strip("()")
         try:
-            data["amount"] = float(data["amount"].replace("$", "").replace(",", ""))
+            amount = float(cleaned)
         except (ValueError, TypeError):
-            data["amount"] = 0.0
+            return 0.0
+    elif isinstance(value, (int, float)):
+        amount = float(value)
+    else:
+        return 0.0
+    return abs(amount)
+
+
+# Variantes que devuelven los modelos para un mismo banco.
+_BANK_ALIASES = {
+    "HEY BANCO": "HEYBANCO",
+    "HEY": "HEYBANCO",
+    "HEYBANK": "HEYBANCO",
+    "BANCO NU": "NU",
+    "NU BANK": "NU",
+    "NUBANK": "NU",
+    "BBVA BANCOMER": "BBVA",
+}
+
+
+def _normalize_bank(value: Any) -> str:
+    bank = " ".join(str(value).split()).upper()
+    return _BANK_ALIASES.get(bank, bank)
+
+
+def _normalize_extraction(data: dict[str, Any]) -> dict[str, Any]:
+    if data.get("amount") is not None:
+        data["amount"] = _normalize_amount(data["amount"])
 
     if "transaction_type" in data:
         tt = str(data["transaction_type"]).strip().lower()
@@ -283,8 +439,8 @@ def _normalize_extraction(data: dict[str, Any]) -> dict[str, Any]:
         else:
             data["transaction_type"] = "Transferencia"
 
-    if "bank" in data:
-        data["bank"] = str(data["bank"]).strip().upper()
+    if data.get("bank") is not None:
+        data["bank"] = _normalize_bank(data["bank"])
 
     if "confidence" not in data:
         data["confidence"] = {

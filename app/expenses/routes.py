@@ -644,7 +644,7 @@ async def process_manual(
     user = await get_user(request, db)
     if not user:
         return RedirectResponse("/login")
-    if engine not in ("gemini", "kimi"):
+    if engine not in ("gemini", "kimi", "deepseek"):
         return HTMLResponse("Motor no valido", status_code=400)
 
     owner_id = None if user.role == "admin" else user.id

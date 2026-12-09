@@ -126,6 +126,26 @@ class TestNormalizeExtraction:
         result = _normalize_extraction(data)
         assert result["amount"] == 0.0
 
+    def test_normalize_amount_negative_float_becomes_positive(self):
+        data = {"amount": -249.85}
+        result = _normalize_extraction(data)
+        assert result["amount"] == 249.85
+
+    def test_normalize_amount_negative_string_becomes_positive(self):
+        data = {"amount": "-$1,234.56"}
+        result = _normalize_extraction(data)
+        assert result["amount"] == 1234.56
+
+    def test_normalize_amount_parentheses_becomes_positive(self):
+        data = {"amount": "(358.32)"}
+        result = _normalize_extraction(data)
+        assert result["amount"] == 358.32
+
+    def test_normalize_amount_none_stays_none(self):
+        data = {"amount": None}
+        result = _normalize_extraction(data)
+        assert result["amount"] is None
+
     def test_normalize_transaction_type_credito(self):
         data = {"transaction_type": "credito"}
         result = _normalize_extraction(data)
@@ -155,6 +175,26 @@ class TestNormalizeExtraction:
         data = {"bank": "  Nu  "}
         result = _normalize_extraction(data)
         assert result["bank"] == "NU"
+
+    def test_normalize_bank_hey_banco_with_space(self):
+        data = {"bank": "Hey  Banco"}
+        result = _normalize_extraction(data)
+        assert result["bank"] == "HEYBANCO"
+
+    def test_normalize_bank_hey_banco_already_normalized(self):
+        data = {"bank": "heybanco"}
+        result = _normalize_extraction(data)
+        assert result["bank"] == "HEYBANCO"
+
+    def test_normalize_bank_banco_nu_alias(self):
+        data = {"bank": "Banco Nu"}
+        result = _normalize_extraction(data)
+        assert result["bank"] == "NU"
+
+    def test_normalize_bank_bbva_bancomer_alias(self):
+        data = {"bank": "BBVA Bancomer"}
+        result = _normalize_extraction(data)
+        assert result["bank"] == "BBVA"
 
     def test_normalize_adds_confidence_defaults(self):
         data = {

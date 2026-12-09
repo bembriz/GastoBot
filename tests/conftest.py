@@ -208,3 +208,25 @@ def _fresh_claim_lock():
     from app.expenses import activity
 
     activity._claim_lock = asyncio.Lock()
+
+
+@pytest.fixture(autouse=True)
+def _no_rate_limit_pacing(monkeypatch):
+    """Sin esperas de pacing en la suite; el espaciamiento se prueba aparte.
+
+    Los limitadores se cachean como singletons, asi que se reinician antes y
+    despues de cada test. Los tests de pacing inyectan reloj/sleep falsos.
+    """
+    monkeypatch.setenv("GASTOSIA_KIMI_RPM", "0")
+    monkeypatch.setenv("GASTOSIA_GEMINI_RPM", "0")
+    monkeypatch.setenv("GASTOSIA_DEEPSEEK_RPM", "0")
+
+    from app.expenses import extraction, rate_limit
+
+    # Sin key de DeepSeek por defecto: evita llamadas de red accidentales.
+    # Los tests que lo necesitan la activan explicitamente.
+    monkeypatch.setattr(extraction, "DEEPSEEK_API_KEY", "", raising=False)
+
+    rate_limit.reset_limiters()
+    yield
+    rate_limit.reset_limiters()

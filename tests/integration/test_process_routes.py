@@ -45,6 +45,17 @@ class TestProcessRoute:
             r = await client.post("/expenses/process", data={"engine": "otro"})
         assert r.status_code == 400
 
+    async def test_process_accepts_deepseek_engine(self, test_admin_user, _clean_activity):
+        mock_batch = AsyncMock(return_value=0)
+        with patch("app.expenses.routes.process_batch", new=mock_batch):
+            async with _make_client(test_admin_user) as client:
+                r = await client.post("/expenses/process", data={"engine": "deepseek"})
+            await asyncio.sleep(0)
+        assert r.status_code == 200
+        assert "iniciado" in r.text.lower()
+        mock_batch.assert_awaited_once()
+        assert mock_batch.await_args.args[0] == "deepseek"
+
     async def test_process_starts_batch_when_idle(self, test_admin_user, _clean_activity):
         mock_batch = AsyncMock(return_value=0)
         with patch("app.expenses.routes.process_batch", new=mock_batch):
